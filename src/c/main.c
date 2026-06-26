@@ -19,7 +19,34 @@
 #define ST_EMPTY 2
 #define ST_ERROR 3
 
-#define MAX_GAMES 24
+// ---- per-platform memory budget ----
+// aplite (OG Pebble / Pebble Steel) is limited to ~24 KB total app RAM.
+// All other platforms have 64 KB or more, so we use larger defaults there.
+#if defined(PBL_PLATFORM_APLITE)
+  #define MAX_GAMES   12
+  #define MAX_MOMENTS 10
+  #define PLAYS_BUF   1800
+  #define LIST_BUF    900
+  #define INBOX_SZ    2048
+#else
+  #define MAX_GAMES   24
+  #define MAX_MOMENTS 24
+  #define PLAYS_BUF   4096
+  #define LIST_BUF    1600
+  #define INBOX_SZ    6144
+#endif
+
+// ---- palette: keeps B&W platforms legible ----
+// GColorYellow/LightGray/DarkGray don't exist on 2-colour displays; map them
+// to white so everything stays visible on the black background.
+#define C_FG     PBL_IF_COLOR_ELSE(GColorWhite,    GColorWhite)
+#define C_ACCENT PBL_IF_COLOR_ELSE(GColorYellow,   GColorWhite)
+#define C_MUTED  PBL_IF_COLOR_ELSE(GColorLightGray,GColorWhite)
+#define C_DIM    PBL_IF_COLOR_ELSE(GColorDarkGray, GColorWhite)
+
+// Round screens (chalk/gabbro) need an inset so content clears the curved corners.
+#define RND_INSET PBL_IF_ROUND_ELSE(18, 0)
+
 #define ABBR_LEN 5
 #define ROW_H 74
 #define LOGO_PX 26
@@ -38,7 +65,7 @@ typedef struct {
 static Game s_games[MAX_GAMES];
 static int s_game_count = 0;
 static int s_status = ST_LOADING;
-static char s_list_buf[1600];
+static char s_list_buf[LIST_BUF];
 
 // ---- detail model ----
 
@@ -63,7 +90,6 @@ static Detail s_detail;
 // (scoring or not) come first, then earlier scoring plays, ending with the game
 // start. For finished games it's scoring plays 9th->1st, then game start.
 
-#define MAX_MOMENTS 24
 typedef struct {
   char tag[8];     // "Top 7" / "Bot 3" / "" for the game-start row
   char desc[144];  // play description (natural cap; MLB descriptions ~140 chars max)
@@ -74,7 +100,7 @@ typedef struct {
 
 static Moment s_moments[MAX_MOMENTS];
 static int s_moment_count = 0;
-static char s_plays_buf[4096];
+static char s_plays_buf[PLAYS_BUF];
 static int16_t s_header_h = 0;
 static int16_t s_content_h = 0;
 
@@ -96,9 +122,9 @@ static const GPathInfo BASE_PATH_INFO = {
   4, (GPoint[]) {{0, -7}, {7, 0}, {0, 7}, {-7, 0}}
 };
 
-#define CONTENT_W 200
+// Screen width is read at runtime (layer_get_bounds) so the same code works
+// across all Pebble screen widths (144/180/200/260 px).
 #define DETAIL_PAD 6
-#define TEXT_W (CONTENT_W - 2 * DETAIL_PAD)
 
 // ---- string parsing ----
 
@@ -234,46 +260,58 @@ static void send_request_detail(uint32_t pk) {
 static void draw_base(GContext *ctx, int cx, int cy, bool filled) {
   gpath_move_to(s_base_path, GPoint(cx, cy));
   if (filled) {
-    graphics_context_set_fill_color(ctx, GColorWhite);
+    graphics_context_set_fill_color(ctx, C_FG);
     gpath_draw_filled(ctx, s_base_path);
   }
-  graphics_context_set_stroke_color(ctx, GColorWhite);
+  graphics_context_set_stroke_color(ctx, C_FG);
   gpath_draw_outline(ctx, s_base_path);
 }
 
+// On round screens the top of the circle is pinched, so push the whole header
+// down out of the clipped zone.
+#define RND_TOP PBL_IF_ROUND_ELSE(28, 0)
+
 // Header height depends on whether the live extras (bases/count/batter) show.
 static int16_t header_height(void) {
-  return (s_detail.state == 'L') ? 174 : 78;
+  return ((s_detail.state == 'L') ? 174 : 78) + RND_TOP;
 }
 
 // Draw the fixed header (logos + score + status, plus live extras) at the top of
-// the scroll content.
-static void draw_header(GContext *ctx) {
-  graphics_context_set_text_color(ctx, GColorWhite);
+// the scroll content. W is the layer/screen pixel width.
+static void draw_header(GContext *ctx, int W) {
+  int rnd = RND_INSET;
+  int top = RND_TOP;  // vertical offset so content clears the round top
+  int text_w = W - 2 * DETAIL_PAD - 2 * rnd;
+  graphics_context_set_text_color(ctx, C_FG);
 
+  // Logos are only bundled on 64-colour platforms; skip them on B&W. On round
+  // screens the extra `rnd`/`top` insets keep them clear of the curved corners.
+#ifndef PBL_BW
   uint32_t al = team_logo_resource(s_detail.away_id);
   uint32_t hl = team_logo_resource(s_detail.home_id);
   if (al) {
     GBitmap *bm = gbitmap_create_with_resource(al);
-    graphics_draw_bitmap_in_rect(ctx, bm, GRect(8, 6, LOGO_PX, LOGO_PX));
+    graphics_draw_bitmap_in_rect(ctx, bm, GRect(8 + rnd, 6 + top, LOGO_PX, LOGO_PX));
     gbitmap_destroy(bm);
   }
   if (hl) {
     GBitmap *bm = gbitmap_create_with_resource(hl);
-    graphics_draw_bitmap_in_rect(ctx, bm, GRect(CONTENT_W - 8 - LOGO_PX, 6, LOGO_PX, LOGO_PX));
+    graphics_draw_bitmap_in_rect(ctx, bm, GRect(W - 8 - rnd - LOGO_PX, 6 + top, LOGO_PX, LOGO_PX));
     gbitmap_destroy(bm);
   }
+#endif
 
   char score[16];
   snprintf(score, sizeof(score), "%d - %d", s_detail.away_r, s_detail.home_r);
+  // Score box spans the space between the two logos (or full width on B&W).
   graphics_draw_text(ctx, score, fonts_get_system_font(FONT_KEY_GOTHIC_28_BOLD),
-                     GRect(40, 2, CONTENT_W - 80, 32), GTextOverflowModeFill,
+                     GRect(40 + rnd, 2 + top, W - 80 - 2 * rnd, 32), GTextOverflowModeFill,
                      GTextAlignmentCenter, NULL);
 
   graphics_draw_text(ctx, s_detail.away_abbr, fonts_get_system_font(FONT_KEY_GOTHIC_14),
-                     GRect(2, 34, 44, 16), GTextOverflowModeFill, GTextAlignmentCenter, NULL);
+                     GRect(2 + rnd, 34 + top, 44, 16), GTextOverflowModeFill, GTextAlignmentCenter, NULL);
   graphics_draw_text(ctx, s_detail.home_abbr, fonts_get_system_font(FONT_KEY_GOTHIC_14),
-                     GRect(CONTENT_W - 46, 34, 44, 16), GTextOverflowModeFill,
+                     GRect(W - 46 - rnd, 34 + top, 44, 16), GTextOverflowModeFill,
                      GTextAlignmentCenter, NULL);
 
   char line[24];
@@ -286,11 +324,13 @@ static void draw_header(GContext *ctx) {
     snprintf(line, sizeof(line), "%s", s_detail.inning);
   }
   graphics_draw_text(ctx, line, fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
-                     GRect(0, 52, CONTENT_W, 24), GTextOverflowModeFill,
+                     GRect(rnd, 52 + top, W - 2 * rnd, 24), GTextOverflowModeFill,
                      GTextAlignmentCenter, NULL);
 
   if (s_detail.state == 'L') {
-    int cx = 60, cy = 104;
+    // Bases diamond at ~30% from left; B-S count in the right half.
+    int cx = W / 3, cy = 104 + top;
+    int bsx = W / 2 + 4;
     draw_base(ctx, cx, cy - 16, s_detail.b2);  // 2nd
     draw_base(ctx, cx + 16, cy, s_detail.b1);  // 1st
     draw_base(ctx, cx - 16, cy, s_detail.b3);  // 3rd
@@ -298,71 +338,77 @@ static void draw_header(GContext *ctx) {
     char count[8];
     snprintf(count, sizeof(count), "%d-%d", s_detail.balls, s_detail.strikes);
     graphics_draw_text(ctx, count, fonts_get_system_font(FONT_KEY_GOTHIC_28_BOLD),
-                       GRect(120, 86, 76, 32), GTextOverflowModeFill,
+                       GRect(bsx, 86 + top, W - bsx - 4, 32), GTextOverflowModeFill,
                        GTextAlignmentCenter, NULL);
     graphics_draw_text(ctx, "B-S", fonts_get_system_font(FONT_KEY_GOTHIC_14),
-                       GRect(120, 118, 76, 16), GTextOverflowModeFill,
+                       GRect(bsx, 118 + top, W - bsx - 4, 16), GTextOverflowModeFill,
                        GTextAlignmentCenter, NULL);
 
     if (s_detail.batter[0]) {
       char t[40];
       snprintf(t, sizeof(t), "AB: %s", s_detail.batter);
       graphics_draw_text(ctx, t, fonts_get_system_font(FONT_KEY_GOTHIC_14),
-                         GRect(6, 138, TEXT_W, 18), GTextOverflowModeFill,
+                         GRect(DETAIL_PAD + rnd, 138 + top, text_w, 18), GTextOverflowModeFill,
                          GTextAlignmentLeft, NULL);
     }
     if (s_detail.pitcher[0]) {
       char t[40];
       snprintf(t, sizeof(t), "P: %s", s_detail.pitcher);
       graphics_draw_text(ctx, t, fonts_get_system_font(FONT_KEY_GOTHIC_14),
-                         GRect(6, 156, TEXT_W, 18), GTextOverflowModeFill,
+                         GRect(DETAIL_PAD + rnd, 156 + top, text_w, 18), GTextOverflowModeFill,
                          GTextAlignmentLeft, NULL);
     }
   }
 
   // Divider under the header.
-  graphics_context_set_stroke_color(ctx, GColorWhite);
+  graphics_context_set_stroke_color(ctx, C_DIM);
   graphics_draw_line(ctx, GPoint(0, header_height() - 1),
-                     GPoint(CONTENT_W, header_height() - 1));
+                     GPoint(W, header_height() - 1));
 }
 
-static void draw_moment(GContext *ctx, const Moment *m) {
+static void draw_moment(GContext *ctx, const Moment *m, int W) {
+  int rnd = RND_INSET;
+  int x = DETAIL_PAD + rnd;
+  int text_w = W - 2 * DETAIL_PAD - 2 * rnd;
+
   if (m->kind == 'G') {
     char t[48];
     if (m->score[0]) snprintf(t, sizeof(t), "Game started · %s", m->score);
     else             snprintf(t, sizeof(t), "Game started");
-    graphics_context_set_text_color(ctx, GColorLightGray);
+    graphics_context_set_text_color(ctx, C_MUTED);
     graphics_draw_text(ctx, t, fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD),
-                       GRect(6, m->y + 4, TEXT_W, 20), GTextOverflowModeFill,
+                       GRect(x, m->y + 4, text_w, 20), GTextOverflowModeFill,
                        GTextAlignmentCenter, NULL);
     return;
   }
 
   // Sub-line: inning tag (left) + score badge (right) for scoring plays.
-  graphics_context_set_text_color(ctx, GColorYellow);
+  graphics_context_set_text_color(ctx, C_ACCENT);
   graphics_draw_text(ctx, m->tag, fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD),
-                     GRect(6, m->y, TEXT_W, 16), GTextOverflowModeFill,
+                     GRect(x, m->y, text_w, 16), GTextOverflowModeFill,
                      GTextAlignmentLeft, NULL);
   if (m->score[0]) {
     graphics_draw_text(ctx, m->score, fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD),
-                       GRect(6, m->y, TEXT_W, 16), GTextOverflowModeFill,
+                       GRect(x, m->y, text_w, 16), GTextOverflowModeFill,
                        GTextAlignmentRight, NULL);
   }
 
   // Description (wrapped).
-  graphics_context_set_text_color(ctx, GColorWhite);
+  graphics_context_set_text_color(ctx, C_FG);
   graphics_draw_text(ctx, m->desc, fonts_get_system_font(FONT_KEY_GOTHIC_14),
-                     GRect(6, m->y + 18, TEXT_W, m->h - 22), GTextOverflowModeWordWrap,
+                     GRect(x, m->y + 18, text_w, m->h - 22), GTextOverflowModeWordWrap,
                      GTextAlignmentLeft, NULL);
 
   // Divider.
-  graphics_context_set_stroke_color(ctx, GColorDarkGray);
-  graphics_draw_line(ctx, GPoint(6, m->y + m->h - 3),
-                     GPoint(CONTENT_W - 6, m->y + m->h - 3));
+  graphics_context_set_stroke_color(ctx, C_DIM);
+  graphics_draw_line(ctx, GPoint(x, m->y + m->h - 3),
+                     GPoint(W - x, m->y + m->h - 3));
 }
 
 // Compute each moment's y/height and the total scroll-content height.
-static void detail_layout(void) {
+// W is the screen pixel width, used to measure wrapped text correctly.
+static void detail_layout(int W) {
+  int text_w = W - 2 * DETAIL_PAD - 2 * RND_INSET;
   s_header_h = header_height();
   GFont fdesc = fonts_get_system_font(FONT_KEY_GOTHIC_14);
   int16_t y = s_header_h + 4;
@@ -375,7 +421,7 @@ static void detail_layout(void) {
       desch = 24;
     } else if (m->desc[0]) {
       GSize sz = graphics_text_layout_get_content_size(
-          m->desc, fdesc, GRect(0, 0, TEXT_W, 400),
+          m->desc, fdesc, GRect(0, 0, text_w, 400),
           GTextOverflowModeWordWrap, GTextAlignmentLeft);
       desch = sz.h;
     }
@@ -387,26 +433,28 @@ static void detail_layout(void) {
 }
 
 static void detail_content_update(Layer *layer, GContext *ctx) {
+  int W = layer_get_bounds(layer).size.w;
   if (!s_detail.loaded) {
-    graphics_context_set_text_color(ctx, GColorWhite);
+    graphics_context_set_text_color(ctx, C_FG);
     graphics_draw_text(ctx, "Loading…", fonts_get_system_font(FONT_KEY_GOTHIC_24),
-                       GRect(0, 90, CONTENT_W, 30), GTextOverflowModeFill,
+                       GRect(0, 90, W, 30), GTextOverflowModeFill,
                        GTextAlignmentCenter, NULL);
     return;
   }
-  draw_header(ctx);
-  for (int i = 0; i < s_moment_count; i++) draw_moment(ctx, &s_moments[i]);
+  draw_header(ctx, W);
+  for (int i = 0; i < s_moment_count; i++) draw_moment(ctx, &s_moments[i], W);
 }
 
 // Re-run layout and resize the scroll content (called when data arrives).
 static void detail_refresh_layout(void) {
   if (!s_detail_content || !s_detail_scroll) return;
-  detail_layout();
-  // Fill at least the visible scroll area (adjusted for the time bar if shown).
   GRect sf = layer_get_frame(scroll_layer_get_layer(s_detail_scroll));
+  int W = sf.size.w;
+  detail_layout(W);
+  // Fill at least the visible scroll area (adjusted for the time bar if shown).
   int16_t h = s_content_h < sf.size.h ? sf.size.h : s_content_h;
-  layer_set_frame(s_detail_content, GRect(0, 0, CONTENT_W, h));
-  scroll_layer_set_content_size(s_detail_scroll, GSize(CONTENT_W, h));
+  layer_set_frame(s_detail_content, GRect(0, 0, W, h));
+  scroll_layer_set_content_size(s_detail_scroll, GSize(W, h));
   layer_mark_dirty(s_detail_content);
 }
 
@@ -420,7 +468,7 @@ static void time_bar_update_proc(Layer *layer, GContext *ctx) {
   graphics_draw_text(ctx, buf, fonts_get_system_font(FONT_KEY_GOTHIC_14),
                      GRect(0, 1, b.size.w, TIME_BAR_H - 2),
                      GTextOverflowModeFill, GTextAlignmentCenter, NULL);
-  graphics_context_set_stroke_color(ctx, GColorDarkGray);
+  graphics_context_set_stroke_color(ctx, C_DIM);
   graphics_draw_line(ctx, GPoint(0, TIME_BAR_H - 1), GPoint(b.size.w, TIME_BAR_H - 1));
 }
 
@@ -515,18 +563,23 @@ static const char *status_message(void) {
 
 static void draw_team_line(GContext *ctx, GRect b, int y, uint16_t team_id,
                            const char *abbr, const char *score, GColor text) {
+  int rnd = RND_INSET;  // inset on round so content clears the curved edges
+  // On B&W platforms logos aren't bundled; shift the abbr left to use the space.
+  int abbr_x = PBL_IF_COLOR_ELSE(6 + LOGO_PX + 6, 6) + rnd;
+#ifndef PBL_BW
   uint32_t res = team_logo_resource(team_id);
   if (res) {
     GBitmap *bm = gbitmap_create_with_resource(res);
-    graphics_draw_bitmap_in_rect(ctx, bm, GRect(6, y, LOGO_PX, LOGO_PX));
+    graphics_draw_bitmap_in_rect(ctx, bm, GRect(6 + rnd, y, LOGO_PX, LOGO_PX));
     gbitmap_destroy(bm);
   }
+#endif
   graphics_context_set_text_color(ctx, text);
   graphics_draw_text(ctx, abbr, fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD),
-                     GRect(38, y - 2, 90, 28), GTextOverflowModeFill,
+                     GRect(abbr_x, y - 2, 90, 28), GTextOverflowModeFill,
                      GTextAlignmentLeft, NULL);
   graphics_draw_text(ctx, score, fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD),
-                     GRect(b.size.w - 58, y - 2, 52, 28), GTextOverflowModeFill,
+                     GRect(b.size.w - 58 - rnd, y - 2, 52, 28), GTextOverflowModeFill,
                      GTextAlignmentRight, NULL);
 }
 
@@ -548,9 +601,10 @@ static void menu_draw_row(GContext *ctx, const Layer *cell_layer,
   draw_team_line(ctx, b, 4, g->away_id, g->away_abbr, g->away_score, text);
   draw_team_line(ctx, b, 32, g->home_id, g->home_abbr, g->home_score, text);
 
+  int abbr_x = PBL_IF_COLOR_ELSE(6 + LOGO_PX + 6, 6) + RND_INSET;
   graphics_context_set_text_color(ctx, text);
   graphics_draw_text(ctx, g->inning, fonts_get_system_font(FONT_KEY_GOTHIC_14),
-                     GRect(38, 56, b.size.w - 44, 16), GTextOverflowModeFill,
+                     GRect(abbr_x, 56, b.size.w - abbr_x - 6 - RND_INSET, 16), GTextOverflowModeFill,
                      GTextAlignmentLeft, NULL);
 }
 
@@ -563,6 +617,7 @@ static void list_window_load(Window *window) {
   Layer *root = window_get_root_layer(window);
   GRect b = layer_get_bounds(root);
   s_menu_layer = menu_layer_create(b);
+  menu_layer_set_center_focused(s_menu_layer, PBL_IF_ROUND_ELSE(true, false));
   menu_layer_set_callbacks(s_menu_layer, NULL, (MenuLayerCallbacks) {
     .get_num_rows = menu_num_rows,
     .get_cell_height = menu_cell_height,
@@ -619,7 +674,7 @@ static void init(void) {
   }
 
   app_message_register_inbox_received(inbox_received);
-  app_message_open(6144, 256);  // large inbox: LIST + DETAIL + PLAYS (longer descs)
+  app_message_open(INBOX_SZ, 256);
 
   s_list_window = window_create();
   window_set_window_handlers(s_list_window, (WindowHandlers) {

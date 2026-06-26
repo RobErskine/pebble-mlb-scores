@@ -32,6 +32,7 @@ var openDetailPk = 0;           // != 0 while a detail window is open on the wat
 var openDetailState = 0;        // 'P'/'L'/'F' of the open game; 0 = none
 var lastAnyLive = false;        // last schedule view (for cadence decisions)
 var pollTimer = null;
+var watchPlatform = '';         // set at 'ready'; used to cap payloads on tight-RAM platforms
 
 // ---- helpers ----
 
@@ -143,6 +144,9 @@ function fetchSchedule() {
     });
 
     lastAnyLive = anyLive;
+    // aplite has a 2 KB inbox; cap the game list to fit.
+    var maxGames = (watchPlatform === 'aplite') ? 12 : 24;
+    if (rows.length > maxGames) rows = rows.slice(0, maxGames);
     send({ STATUS: ST_OK, LIST: rows.join('\n') });
     scheduleNextPoll();
   }, function (err) {
@@ -196,6 +200,9 @@ function buildMoments(live, gameData, sc, ls) {
   var rows = [];
   var seen = {};
 
+  // aplite has a 2 KB inbox; leave room for the game-start row at the end.
+  var maxMoments = (watchPlatform === 'aplite') ? 9 : 23;
+
   if (isLive && curInning) {
     for (var i = allp.length - 1; i >= 0; i--) {
       var p = allp[i];
@@ -203,11 +210,11 @@ function buildMoments(live, gameData, sc, ls) {
       if (!(p.result && (p.result.description || p.result.event))) continue;  // skip empty AB
       rows.push(momentRow(p, 'P'));
       seen[p.about.atBatIndex] = 1;
-      if (rows.length >= 23) break;
+      if (rows.length >= maxMoments) break;
     }
   }
 
-  for (var j = scoringIdx.length - 1; j >= 0 && rows.length < 23; j--) {
+  for (var j = scoringIdx.length - 1; j >= 0 && rows.length < maxMoments; j--) {
     var sp = allp[scoringIdx[j]];
     if (!sp || !sp.about || seen[sp.about.atBatIndex]) continue;
     rows.push(momentRow(sp, 'S'));
@@ -285,6 +292,10 @@ function sendShowTime() {
 // ---- Pebble lifecycle ----
 
 Pebble.addEventListener('ready', function () {
+  try {
+    var info = Pebble.getActiveWatchInfo();
+    watchPlatform = (info && info.platform) ? info.platform : '';
+  } catch (e) { watchPlatform = ''; }
   loadSettings();
   send({ STATUS: ST_LOADING });
   sendShowTime();

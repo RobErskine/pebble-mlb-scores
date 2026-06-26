@@ -9,6 +9,11 @@ typedef struct {
   uint32_t logo_resource;  // RESOURCE_ID_LOGO_<id>
 } TeamEntry;
 
+// Logos are only bundled for the 64-colour platforms (the white-chip PNGs are
+// invisible on B&W displays). On B&W platforms (aplite/diorite/flint) the logo
+// resources aren't bundled, so guard the table out and return 0 there.
+#ifndef PBL_BW
+
 static const TeamEntry TEAMS[] = {
   {108, RESOURCE_ID_LOGO_108}, {109, RESOURCE_ID_LOGO_109},
   {110, RESOURCE_ID_LOGO_110}, {111, RESOURCE_ID_LOGO_111},
@@ -29,10 +34,18 @@ static const TeamEntry TEAMS[] = {
 
 #define TEAM_COUNT (sizeof(TEAMS) / sizeof(TEAMS[0]))
 
-// Returns the logo resource id for a team, or 0 if the id is unknown.
 static inline uint32_t team_logo_resource(uint16_t id) {
   for (unsigned i = 0; i < TEAM_COUNT; i++) {
     if (TEAMS[i].id == id) return TEAMS[i].logo_resource;
   }
   return 0;
 }
+
+#else  // PBL_BW: logos not bundled on B&W platforms.
+
+static inline uint32_t team_logo_resource(uint16_t id) {
+  (void) id;
+  return 0;
+}
+
+#endif
